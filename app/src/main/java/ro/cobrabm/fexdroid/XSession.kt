@@ -158,8 +158,7 @@ class XSession(
             shmid = -1
             all
         }
-        val orphans = ProcessTree.orphansUnder(env.files.path, keep = listOf("fxshmd"))
-        ProcessTree.killTrees(procs, orphans, log = log)
+        ProcessTree.killTrees(procs, orphanDir = env.files.path, keep = listOf("fxshmd"), log = log)
     }
 }
 
