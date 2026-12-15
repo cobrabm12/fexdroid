@@ -60,6 +60,9 @@ int main(void) {
     fns.GetIntArrayRegion = region;
     env_storage = &fns;
 
+    CHECK(!Java_ro_cobrabm_fexdroid_PadBridge_open(env, NULL, 0), "open before start is refused");
+    Java_ro_cobrabm_fexdroid_PadBridge_close(env, NULL, 0);
+
     char data[] = "/tmp/padtest-XXXXXX";
     if (!mkdtemp(data)) { perror("mkdtemp"); return 1; }
     char data_slash[256], dir[256];
@@ -158,6 +161,11 @@ int main(void) {
     poll(&p, 1, 1000);
     n = read(fd, got, sizeof got);
     CHECK(n == 2 * 24 && got[0].value == 0, "still delivered after a write");
+
+    // Race unplug against writes the server has not necessarily consumed yet.
+    for (int i = 0; i < 16; ++i) {
+        if (write(fd, &ff, sizeof ff) != sizeof ff) { CHECK(0, "queued rumble write"); break; }
+    }
 
     // Unplugged: readers see the end, the node is gone, a later open fails.
     Java_ro_cobrabm_fexdroid_PadBridge_close(env, NULL, 0);

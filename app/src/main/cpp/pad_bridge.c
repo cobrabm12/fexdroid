@@ -87,7 +87,10 @@ static void *serve(void *arg) {
         }
         pthread_mutex_unlock(&lock);
 
-        if (poll(fds, n, -1) < 0 && errno != EINTR) break;
+        if (poll(fds, n, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
 
         pthread_mutex_lock(&lock);
         for (int i = 0; i < n; i++) {
@@ -132,7 +135,17 @@ static void *serve(void *arg) {
 
 static void close_slot(int s) {
     struct pad *p = &pads[s];
-    for (int c = 0; c < MAX_CLIENTS; c++) drop_client(&p->clients[c]);
+    for (int c = 0; c < MAX_CLIENTS; c++) {
+        struct client *cl = &p->clients[c];
+        if (cl->fd < 0) continue;
+        // Closing a Unix socket with unread rumble packets resets the guest's
+        // connection. Block new writes and discard queued packets before EOF.
+        if (shutdown(cl->fd, SHUT_RD) == 0) {
+            char byte;
+            while (recv(cl->fd, &byte, 1, MSG_DONTWAIT) > 0) { }
+        }
+        drop_client(cl);
+    }
     if (p->listen_fd >= 0) {
         close(p->listen_fd);
         char path[300];
@@ -167,7 +180,14 @@ Java_ro_cobrabm_fexdroid_PadBridge_start(JNIEnv *env, jclass cls, jstring jdir) 
         return (*env)->NewStringUTF(env, "Gamepads: pipe failed");
     }
     running = 1;
-    pthread_create(&thread, NULL, serve, NULL);
+    if (pthread_create(&thread, NULL, serve, NULL) != 0) {
+        running = 0;
+        close(wake[0]);
+        close(wake[1]);
+        wake[0] = wake[1] = -1;
+        pthread_mutex_unlock(&lock);
+        return (*env)->NewStringUTF(env, "Gamepads: thread failed");
+    }
     pthread_mutex_unlock(&lock);
     return (*env)->NewStringUTF(env, "Gamepads: on");
 }
@@ -193,7 +213,7 @@ Java_ro_cobrabm_fexdroid_PadBridge_open(JNIEnv *env, jclass cls, jint slot) {
     if (slot < 0 || slot >= MAX_PADS) return JNI_FALSE;
     pthread_mutex_lock(&lock);
     if (!running || pads[slot].listen_fd >= 0) {
-        const jboolean ok = pads[slot].listen_fd >= 0;
+        const jboolean ok = running && pads[slot].listen_fd >= 0;
         pthread_mutex_unlock(&lock);
         return ok;
     }
@@ -219,8 +239,7 @@ Java_ro_cobrabm_fexdroid_PadBridge_close(JNIEnv *env, jclass cls, jint slot) {
     (void)env; (void)cls;
     if (slot < 0 || slot >= MAX_PADS) return;
     pthread_mutex_lock(&lock);
-    close_slot(slot);
-    poke();
+    if (running) { close_slot(slot); poke(); }
     pthread_mutex_unlock(&lock);
 }
 
