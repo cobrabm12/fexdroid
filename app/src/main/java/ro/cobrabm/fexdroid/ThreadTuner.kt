@@ -1,6 +1,8 @@
 package ro.cobrabm.fexdroid
 
 import android.os.Process
+import android.system.Os
+import android.system.OsConstants
 import java.io.File
 import kotlin.concurrent.thread
 
@@ -71,12 +73,16 @@ object ThreadTuner {
         val mine = ++generation
         val cores = cores() ?: return
         thread(name = "thread-tuner", isDaemon = true) {
+            val ticks = CpuTicks()
+            val hz = Os.sysconf(OsConstants._SC_CLK_TCK).takeIf { it > 0 } ?: 100L
+            var lastSample = System.nanoTime()
             val pid = Process.myPid()
             val uid = Process.myUid()
             var last = HashMap<Int, Long>() // tid -> ticks, of the busiest process
             var lastPid = -1
             var lastProcess = HashMap<Int, Long>()
             var owner = -1
+            var ownerPid = -1
             var candidate = -1
             var seen = 0
             var period = 0
@@ -85,7 +91,8 @@ object ThreadTuner {
             try {
                 while (generation == mine) {
                     Thread.sleep(PERIOD_MS)
-                    val wantedMode = File(files, "tuner.txt").runCatching { readText().trim() }.getOrNull()
+                    if (generation != mine) break
+                    val wantedMode = File(files, "tuner.txt").takeIf { it.isFile }?.runCatching { readText().trim() }?.getOrNull()
                         ?.takeIf { it in setOf("off", "pin", "big") || masks(it, cores) != null } ?: "big"
                     if (wantedMode != mode) {
                         if (active) { place(uid, -1, -1, cores, "off"); active = false }
@@ -94,26 +101,30 @@ object ThreadTuner {
                     if (mode == "off") { status = "off"; continue }
                     // The busiest process of the session, then its busiest thread.
                     val process = HashMap<Int, Long>()
-                    for (p in pids(uid)) if (p != pid) ticks(File("/proc/$p/stat"))?.let { process[p] = it }
+                    for (p in pids(uid)) if (p != pid) ticks.read(File("/proc/$p/stat"))?.let { process[p] = it }
                     val busiest = process.maxByOrNull { (p, t) -> lastProcess[p]?.let { t - it } ?: 0L }?.key
                     lastProcess = process
                     if (busiest == null) continue
                     val now = HashMap<Int, Long>()
                     File("/proc/$busiest/task").list()?.forEach { t ->
                         val tid = t.toIntOrNull() ?: return@forEach
-                        ticks(File("/proc/$busiest/task/$t/stat"))?.let { now[tid] = it }
+                        ticks.read(File("/proc/$busiest/task/$t/stat"))?.let { now[tid] = it }
                     }
                     val top = if (busiest == lastPid) now.maxByOrNull { (t, v) -> last[t]?.let { v - it } ?: 0L } else null
-                    val share = top?.let { (t, v) -> (v - (last[t] ?: v)) * 10.0 / PERIOD_MS } ?: 0.0 // ticks are 10 ms
+                    val sample = System.nanoTime()
+                    val elapsed = (sample - lastSample).coerceAtLeast(1L) / 1e9
+                    lastSample = sample
+                    val share = top?.let { (t, v) -> (v - (last[t] ?: v)) / (hz * elapsed) } ?: 0.0
                     last = now; lastPid = busiest
                     val wanted = if (top != null && share >= HEAVY) top.key else -1
                     if (wanted == candidate) seen++ else { candidate = wanted; seen = 1 }
                     if (candidate != owner && seen >= STABLE) {
                         owner = candidate
-                        place(uid, if (owner < 0) -1 else busiest, owner, cores, if (owner < 0) "off" else mode)
+                        ownerPid = if (owner < 0) -1 else busiest
+                        place(uid, ownerPid, owner, cores, if (owner < 0) "off" else mode)
                         active = owner >= 0
                     } else if (active && ++period % EVERYTHING_EVERY == 0) {
-                        place(uid, busiest, owner, cores, mode) // Threads started since.
+                        place(uid, ownerPid, owner, cores, mode) // Threads started since.
                     }
                     status = if (owner < 0) "no busy thread" else
                         "$mode: thread $owner (${name(owner)}) alone on core " +
@@ -131,13 +142,6 @@ object ThreadTuner {
 
     private fun pids(uid: Int): List<Int> = File("/proc").list()?.mapNotNull { it.toIntOrNull() }
         ?.filter { File("/proc/$it").runCatching { android.system.Os.stat(path).st_uid == uid }.getOrDefault(false) }.orEmpty()
-
-    /** utime + stime of /proc/.../stat. */
-    private fun ticks(stat: File): Long? = stat.runCatching {
-        val s = readText()
-        val f = s.substring(s.lastIndexOf(')') + 2).split(' ')
-        f[11].toLong() + f[12].toLong()
-    }.getOrNull()
 
     private fun name(tid: Int) = File("/proc/$tid/comm").runCatching { readText().trim() }.getOrDefault("?")
 
@@ -162,7 +166,11 @@ object ThreadTuner {
         val (ownerMask, gameMask, otherMask) = when (mode) {
             "off" -> listOf(cores.all, cores.all, cores.all)
             "pin" -> (cores.all and cores.fast.inv()).let { listOf(cores.fast, it, it) }
-            "big" -> listOf(cores.fast, cores.big and cores.fast.inv(), cores.small)
+            "big" -> {
+                // Some phones have just one core above the big-core threshold.
+                val workers = (cores.big and cores.fast.inv()).takeIf { it != 0L } ?: cores.small
+                listOf(cores.fast, workers, cores.small)
+            }
             else -> masks(mode, cores) ?: return
         }
         val rules = rules(mode, cores)
