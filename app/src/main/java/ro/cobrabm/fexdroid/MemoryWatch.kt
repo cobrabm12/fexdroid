@@ -31,10 +31,15 @@ object MemoryWatch {
     @Volatile var last = ""; private set
 
     private fun meminfo(): Map<String, Long> = File("/proc/meminfo").runCatching {
-        readLines().mapNotNull { l ->
-            val f = l.split(Regex("[:\\s]+"))
-            f.getOrNull(1)?.toLongOrNull()?.let { f[0] to it }
-        }.toMap()
+        val values = HashMap<String, Long>()
+        forEachLine { line ->
+            val key = line.substringBefore(':')
+            when (key) {
+                "MemTotal", "MemAvailable", "SwapTotal", "SwapFree", "GPUTotalUsed" ->
+                    line.substringAfter(':').trim().substringBefore(' ').toLongOrNull()?.let { values[key] = it }
+            }
+        }
+        values
     }.getOrDefault(emptyMap())
 
     /**
@@ -58,6 +63,7 @@ object MemoryWatch {
             try {
                 while (generation == mine) {
                     Thread.sleep(PERIOD_MS)
+                    if (generation != mine) break
                     val m = meminfo()
                     val available = m["MemAvailable"] ?: continue
                     val swapTotal = m["SwapTotal"] ?: 0

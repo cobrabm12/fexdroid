@@ -10,9 +10,7 @@
 // (tools/fxpresent/fxpresent-proto.h): they are shown as they come and Xvfb's
 // framebuffer is looked at only while no such frames arrive.
 #include <android/log.h>
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
+#include "display_pixels.h"
 #include <android/native_window_jni.h>
 #include <errno.h>
 #include <jni.h>
@@ -25,6 +23,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -113,7 +112,7 @@ static void direct_close(void) {
 static void direct_accept(void) {
     int c = accept4(g.listen, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (c < 0) return;
-    struct fxpresent_hello hello;
+    struct fxpresent_hello hello = {0};
     char cbuf[CMSG_SPACE(sizeof(int))];
     struct iovec iov = { &hello, sizeof hello };
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof cbuf };
@@ -123,10 +122,13 @@ static void direct_accept(void) {
         for (struct cmsghdr *m = CMSG_FIRSTHDR(&msg); m; m = CMSG_NXTHDR(&msg, m))
             if (m->cmsg_level == SOL_SOCKET && m->cmsg_type == SCM_RIGHTS) memcpy(&fd, CMSG_DATA(m), sizeof fd);
     const uint64_t need = (uint64_t)hello.first_frame + (uint64_t)hello.frame_size * hello.slots;
+    struct stat st;
     if (fd < 0 || hello.magic != FXPRESENT_MAGIC || hello.version != FXPRESENT_VERSION || hello.slots != FXPRESENT_SLOTS ||
         hello.width == 0 || hello.height == 0 || hello.width > 16384 || hello.height > 16384 ||
         hello.stride < hello.width * 4 || hello.first_frame < sizeof(struct fxpresent_shared) ||
-        (uint64_t)hello.stride * hello.height > hello.frame_size || need > (1ull << 31)) {
+        (uint64_t)hello.stride * hello.height > hello.frame_size || need > (1ull << 31) ||
+        ((hello.stride | hello.first_frame | hello.frame_size) & 3) ||
+        fstat(fd, &st) != 0 || st.st_size < (off_t)need) {
         LOGE("direct frames: a hello that makes no sense");
         if (fd >= 0) close(fd);
         close(c);
@@ -141,34 +143,6 @@ static void direct_accept(void) {
     g.mem_size = need;
     g.hello = hello;
     LOGI("direct frames from process %d: %ux%u, %u bytes a row", hello.pid, hello.width, hello.height, hello.stride);
-}
-
-// X and Mesa's frames are B,G,R,X; the window wants R,G,B,A: swap R and B, alpha opaque.
-// Returns the 32-bit wrap-around sum of the source pixels (the change detection's row sum).
-static uint32_t copy_row(uint32_t *dst, const uint32_t *src, uint32_t n) {
-    uint32_t x = 0, sum = 0;
-#if defined(__aarch64__)
-    uint32x4_t acc = vdupq_n_u32(0);
-    const uint8x16_t opaque = vdupq_n_u8(0xff);
-    for (; x + 16 <= n; x += 16) {
-        uint8x16x4_t p = vld4q_u8((const uint8_t *)(src + x));
-        acc = vaddq_u32(acc, vaddq_u32(vaddq_u32(vld1q_u32(src + x), vld1q_u32(src + x + 4)),
-                                       vaddq_u32(vld1q_u32(src + x + 8), vld1q_u32(src + x + 12))));
-        uint8x16x4_t q = { { p.val[2], p.val[1], p.val[0], opaque } };
-        vst4q_u8((uint8_t *)(dst + x), q);
-    }
-    sum = vaddvq_u32(acc);
-#endif
-    for (; x < n; x++) {
-        const uint32_t p = src[x];
-        dst[x] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu) | 0xff000000u;
-        sum += p;
-    }
-    return sum;
-}
-
-static void fill_black(uint32_t *dst, uint32_t n) {
-    for (uint32_t x = 0; x < n; x++) dst[x] = 0xff000000u;
 }
 
 // The newest frame of the game, at its place on the X screen of w x ht. False: nothing shown.
@@ -188,19 +162,16 @@ static bool direct_show(uint32_t w, uint32_t ht) {
         const uint8_t *frame = g.mem + g.hello.first_frame + (size_t)slot * g.hello.frame_size;
         const uint32_t rows = (uint32_t)buf.height < ht ? (uint32_t)buf.height : ht;
         const uint32_t cols = (uint32_t)buf.width < w ? (uint32_t)buf.width : w;
+        const struct frame_span span = frame_span(fx, g.hello.width, cols);
         for (uint32_t y = 0; y < rows; y++) {
             uint32_t *dst = (uint32_t *)buf.bits + (size_t)y * (size_t)buf.stride;
             const int64_t sy = (int64_t)y - fy;
-            if (sy < 0 || sy >= g.hello.height) { fill_black(dst, cols); continue; }
+            if (!span.count || sy < 0 || sy >= g.hello.height) { fill_black(dst, cols); continue; }
             const uint32_t *src = (const uint32_t *)(frame + (size_t)sy * g.hello.stride);
-            // Columns [x0, x1) of the window show the frame; the rest is black.
-            int64_t x0 = fx < 0 ? 0 : fx, x1 = (int64_t)fx + g.hello.width;
-            if (x0 > cols) x0 = cols;
-            if (x1 > cols) x1 = cols;
-            if (x1 < x0) x1 = x0;
-            fill_black(dst, (uint32_t)x0);
-            copy_row(dst + x0, src + (x0 - fx), (uint32_t)(x1 - x0));
-            fill_black(dst + x1, cols - (uint32_t)x1);
+            if (span.dst) fill_black(dst, span.dst);
+            copy_direct(dst + span.dst, src + span.src, span.count);
+            const uint32_t end = span.dst + span.count;
+            if (end < cols) fill_black(dst + end, cols - end);
         }
         ANativeWindow_unlockAndPost(g.win);
         shown = true;
@@ -235,7 +206,8 @@ static void *render_loop(void *arg) {
     uint32_t ncolors = be32(h + 4 * XWD_NCOLORS);
     size_t off = hdr + (size_t)ncolors * XWD_COLOR_SIZE;
     LOGI("framebuffer %ux%u bpp=%u stride=%u pixels at +%zu (segment %zu bytes)", w, ht, bpp, stride, off, g.seg_size);
-    if (bpp != 32 || off + (size_t)stride * ht > g.seg_size) {
+    if (bpp != 32 || !w || !ht || w > 16384 || ht > 16384 || stride < w * 4 ||
+        ((off | stride) & 3) || off > g.seg_size || ht > (g.seg_size - off) / stride) {
         LOGE("unsupported framebuffer layout");
         return NULL;
     }
@@ -360,25 +332,42 @@ Java_ro_cobrabm_fexdroid_DisplayBridge_start(JNIEnv *env, jclass cls, jobject su
     char msg[256];
     if (fd < 0) {
         snprintf(msg, sizeof msg, "fxshmd attach(shmid %d) failed: %s", shmid, strerror(errno));
+        stop_bridge();
         return (*env)->NewStringUTF(env, msg);
+    }
+    struct stat st;
+    if (size < (XWD_NCOLORS + 1) * 4 || fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size < size) {
+        close(fd);
+        close(sock);
+        stop_bridge();
+        return (*env)->NewStringUTF(env, "invalid framebuffer segment");
     }
     void *p = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (p == MAP_FAILED) {
         snprintf(msg, sizeof msg, "mmap of %zu bytes failed: %s", size, strerror(errno));
         close(sock);
+        stop_bridge();
         return (*env)->NewStringUTF(env, msg);
     }
     g.sock = sock;
     g.seg = p;
     g.seg_size = size;
     g.win = ANativeWindow_fromSurface(env, surface);
+    if (!g.win) {
+        stop_bridge();
+        return (*env)->NewStringUTF(env, "display surface unavailable");
+    }
     g.fps = fps;
     atomic_store(&g.frames, 0);
     atomic_store(&g.changed, 0);
     atomic_store(&g.direct, 0);
     atomic_store(&g.running, true);
-    pthread_create(&g.thread, NULL, render_loop, NULL);
+    if (pthread_create(&g.thread, NULL, render_loop, NULL) != 0) {
+        atomic_store(&g.running, false);
+        stop_bridge();
+        return (*env)->NewStringUTF(env, "display thread could not start");
+    }
     snprintf(msg, sizeof msg, "bridge running: segment %zu bytes", size);
     return (*env)->NewStringUTF(env, msg);
 }

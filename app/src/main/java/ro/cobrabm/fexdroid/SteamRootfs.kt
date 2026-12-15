@@ -7,7 +7,6 @@ import androidx.compose.runtime.setValue
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.zip.GZIPInputStream
 import kotlin.concurrent.thread
 
 /**
@@ -42,6 +41,7 @@ object SteamRootfs {
         else -> t.message ?: t.toString()
     }
 
+    @Synchronized
     fun install(ctx: Context) {
         if (busy) return
         val env = LinuxEnv(ctx.applicationContext)
@@ -49,37 +49,52 @@ object SteamRootfs {
         thread(name = "steam-rootfs") {
             val tmp = File(env.files, "x86_64-steam.part")
             try {
-                tmp.deleteRecursively()
-                tmp.mkdirs()
-                var conn = URL(URL).openConnection() as HttpURLConnection
-                // GitHub answers with a redirect to its storage host.
-                conn.instanceFollowRedirects = true
-                conn.connectTimeout = 20_000
-                conn.readTimeout = 60_000
-                if (conn.responseCode != 200) throw RuntimeException("HTTP ${conn.responseCode} de la $URL")
-                val total = conn.contentLengthLong
-                var done = 0L
-                val counting = object : java.io.FilterInputStream(conn.inputStream.buffered(1 shl 16)) {
-                    private var lastReport = 0L
-                    override fun read(b: ByteArray, off: Int, len: Int): Int {
-                        val n = super.read(b, off, len)
-                        if (n > 0) {
-                            done += n
-                            if (done - lastReport > (1 shl 20)) { lastReport = done; state = State.Working(done, total) }
-                        }
-                        return n
-                    }
+                recoverRootTree(env.x86Steam)
+                deleteRootTree(tmp)
+                if (!tmp.mkdir()) throw java.io.IOException("cannot create $tmp")
+                val conn = URL(URL).openConnection() as HttpURLConnection
+                try {
+                    download(conn, tmp)
+                } finally {
+                    conn.disconnect()
                 }
-                GZIPInputStream(counting, 1 shl 16).use { TarExtractor(tmp).extract(it) }
-                conn.disconnect()
                 File(tmp, ".complete").writeText("$URL\n")
-                env.x86Steam.deleteRecursively()
-                if (!tmp.renameTo(env.x86Steam)) throw RuntimeException("cannot rename ${tmp.path}")
+                replaceRootTree(tmp, env.x86Steam)
                 state = State.Done
             } catch (t: Throwable) {
-                tmp.deleteRecursively()
+                runCatching { deleteRootTree(tmp) }
                 state = State.Failed(explain(t, env))
             }
         }
+    }
+
+    private fun download(conn: HttpURLConnection, tmp: File) {
+        conn.instanceFollowRedirects = true
+        conn.connectTimeout = 20_000
+        conn.readTimeout = 60_000
+        conn.setRequestProperty("Accept-Encoding", "identity")
+        val code = conn.responseCode
+        if (code != 200) throw java.io.IOException("HTTP $code")
+        val total = conn.contentLengthLong
+        var done = 0L
+        conn.inputStream.buffered(1 shl 16).use { raw ->
+            val counting = object : java.io.FilterInputStream(raw) {
+                private var lastReport = 0L
+                private fun count(n: Int): Int {
+                    if (n > 0) {
+                        done += n
+                        if (done - lastReport >= (1 shl 20)) {
+                            lastReport = done
+                            state = State.Working(done, total)
+                        }
+                    }
+                    return n
+                }
+                override fun read(): Int = super.read().also { if (it >= 0) count(1) }
+                override fun read(b: ByteArray, off: Int, len: Int) = count(super.read(b, off, len))
+            }
+            TarExtractor(tmp).extractGzip(counting)
+        }
+        if (total >= 0 && done != total) throw java.io.IOException("incomplete download ($done/$total)")
     }
 }

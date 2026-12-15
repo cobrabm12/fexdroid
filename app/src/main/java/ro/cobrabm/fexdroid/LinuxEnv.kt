@@ -69,7 +69,7 @@ class LinuxEnv(private val ctx: Context) {
         versionFile.delete()
         for ((asset, dir) in listOf("rootfs-arm64.tar" to root, "rootfs-x86_64.tar" to x86Base)) {
             log("Removing $dir …")
-            dir.deleteRecursively()
+            deleteRootTree(dir)
             dir.mkdirs()
             log("Extracting $asset …")
             val t0 = System.nanoTime()

@@ -13,6 +13,7 @@ import java.io.File
  */
 object PerfSnapshot {
     private const val SAMPLE_MS = 3000L
+    private val pageKb by lazy { (Os.sysconf(OsConstants._SC_PAGESIZE) / 1024).takeIf { it > 0 } ?: 4L }
 
     internal data class Proc(val pid: Int, val name: String, val ticks: Long, val rssKb: Long)
     private data class Task(val tid: Int, val name: String, val ticks: Long, val cpu: Int)
@@ -29,7 +30,7 @@ object PerfSnapshot {
         val cmd = read("/proc/$pid/cmdline")?.replace('\u0000', ' ') ?: return@mapNotNull null
         if (dir !in cmd && pid != Os.getpid()) return@mapNotNull null
         val f = statFields(read("/proc/$pid/stat") ?: return@mapNotNull null)
-        val rss = (f.getOrNull(21)?.toLongOrNull() ?: 0) * 4
+        val rss = (f.getOrNull(21)?.toLongOrNull() ?: 0) * pageKb
         // The program itself, without the emulator in front and the directories.
         val words = cmd.split(' ').filter { it.isNotEmpty() }
         val prog = (if (words.firstOrNull()?.endsWith("/FEX") == true) words.getOrNull(1) else words.firstOrNull())

@@ -37,6 +37,14 @@ jobs:
       - name: Build debug APKs (legacy + modern)
         run: ./gradlew --no-daemon --stacktrace assembleLegacyDebug assembleModernDebug
 
+      - name: Test CPU sampling, rootfs installation and ADB helpers
+        run: ./gradlew --no-daemon --stacktrace testLegacyDebugUnitTest
+
+      - name: Check pixel conversion and clipping on the host
+        run: |
+          cc -std=c17 -O2 -Wall -Wextra -Werror tests/bridges/pixels.c -o "$RUNNER_TEMP/pixels"
+          "$RUNNER_TEMP/pixels"
+
       - uses: actions/upload-artifact@v4
         with:
           name: fexdroid-apks-no-payload

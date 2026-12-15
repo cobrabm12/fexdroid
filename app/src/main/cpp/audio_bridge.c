@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 
 #define TAG "fexdroid-audio"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -73,48 +74,78 @@ static AAudioStream *open_stream(void) {
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK) { LOGE("openStream: %s", AAudio_convertResultToText(r)); return NULL; }
     AAudioStream_setBufferSizeInFrames(s, RATE * BUFFER_MS / 1000);
-    AAudioStream_requestStart(s);
+    r = AAudioStream_requestStart(s);
+    if (r != AAUDIO_OK) {
+        LOGE("requestStart: %s", AAudio_convertResultToText(r));
+        AAudioStream_close(s);
+        return NULL;
+    }
     LOGI("AAudio stream: %d Hz, burst %d frames, buffer %d of %d frames", AAudioStream_getSampleRate(s),
          AAudioStream_getFramesPerBurst(s), AAudioStream_getBufferSizeInFrames(s), AAudioStream_getBufferCapacityInFrames(s));
     return s;
 }
 
+// Only the pump owns the stream after startup. Drain the FIFO during an outage
+// so the game cannot block, and retry once per second while audio is arriving.
+static void play_frames(const uint8_t *buf, int32_t frames) {
+    static int64_t retry_at;
+    if (!a.stream) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        if (ms < retry_at) return;
+        a.stream = open_stream();
+        if (!a.stream) {
+            retry_at = ms + 1000;
+            return;
+        }
+    }
+    while (frames > 0) {
+        aaudio_result_t w = AAudioStream_write(a.stream, buf, frames, 1000000000L);
+        if (w <= 0) {
+            // A timeout with zero progress must not spin on the same block.
+            LOGE("AAudio write: %s", w ? AAudio_convertResultToText(w) : "timeout");
+            AAudioStream_close(a.stream);
+            a.stream = NULL;
+            return;
+        }
+        atomic_fetch_add(&a.frames, w);
+        buf += w * FRAME_BYTES;
+        frames -= w;
+    }
+    atomic_store(&a.xruns, AAudioStream_getXRunCount(a.stream));
+}
+
 static void *pump(void *arg) {
     (void)arg;
-    uint8_t buf[FRAME_BYTES * 1024];
-    size_t have = 0;
+    _Alignas(int16_t) uint8_t buf[FRAME_BYTES * 1024];
     while (atomic_load(&a.running)) {
         // Blocks until PulseAudio opens the FIFO for writing; reopen when it closes.
         int fd = open(a.fifo, O_RDONLY | O_CLOEXEC);
         if (fd < 0) { LOGE("open %s: %s", a.fifo, strerror(errno)); sleep(1); continue; }
         int pipe_bytes = fcntl(fd, F_SETPIPE_SZ, FIFO_BYTES);
         LOGI("FIFO opened (%d bytes), streaming", pipe_bytes);
+        size_t have = 0; // A new writer starts on a frame boundary.
         long reported = atomic_load(&a.frames);
         for (;;) {
             ssize_t n = read(fd, buf + have, sizeof buf - have);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;  // writer closed (or error): reopen
             have += (size_t)n;
             size_t whole = have / FRAME_BYTES;
-            if (whole) count_holes((const int16_t *)buf, whole);
-            if (whole && a.stream) {
-                aaudio_result_t w = AAudioStream_write(a.stream, buf, (int32_t)whole, 1000000000L);
-                if (w < 0) {
-                    LOGE("AAudio write: %s; reopening stream", AAudio_convertResultToText(w));
-                    AAudioStream_close(a.stream);
-                    a.stream = open_stream();
-                } else {
-                    long total = atomic_fetch_add(&a.frames, w) + w;
-                    atomic_store(&a.xruns, AAudioStream_getXRunCount(a.stream));
-                    if (total - reported >= 30L * RATE) { // Every 30 s of sound.
-                        LOGI("%ld s played, %d output gaps, %d holes in the sound so far", total / RATE,
-                             atomic_load(&a.xruns), atomic_load(&a.holes));
-                        reported = total;
-                    }
+            if (whole) {
+                count_holes((const int16_t *)buf, whole);
+                play_frames(buf, (int32_t)whole);
+                long total = atomic_load(&a.frames);
+                if (total - reported >= 30L * RATE) {
+                    LOGI("%ld s played, %d output gaps, %d holes in the sound so far", total / RATE,
+                         atomic_load(&a.xruns), atomic_load(&a.holes));
+                    reported = total;
                 }
             }
             size_t used = whole * FRAME_BYTES;
-            memmove(buf, buf + used, have - used);
             have -= used;
+            if (have && used) memmove(buf, buf + used, have);
             if (!atomic_load(&a.running)) break;
         }
         close(fd);
@@ -130,11 +161,18 @@ Java_ro_cobrabm_fexdroid_AudioBridge_start(JNIEnv *env, jclass cls, jstring fifo
     snprintf(a.fifo, sizeof a.fifo, "%s", f);
     (*env)->ReleaseStringUTFChars(env, fifo, f);
     a.stream = open_stream();
-    if (!a.stream) return (*env)->NewStringUTF(env, "AAudio stream could not be opened");
-    atomic_store(&a.running, true);
-    pthread_create(&a.thread, NULL, pump, NULL);
     char msg[600];
-    snprintf(msg, sizeof msg, "audio bridge: %s -> AAudio %d Hz", a.fifo, AAudioStream_getSampleRate(a.stream));
+    if (a.stream)
+        snprintf(msg, sizeof msg, "audio bridge: %s -> AAudio %d Hz", a.fifo, AAudioStream_getSampleRate(a.stream));
+    else
+        snprintf(msg, sizeof msg, "AAudio unavailable, retrying when sound arrives");
+    atomic_store(&a.running, true);
+    if (pthread_create(&a.thread, NULL, pump, NULL) != 0) {
+        if (a.stream) AAudioStream_close(a.stream);
+        a.stream = NULL;
+        atomic_store(&a.running, false);
+        return (*env)->NewStringUTF(env, "audio thread could not start");
+    }
     return (*env)->NewStringUTF(env, msg);
 }
 

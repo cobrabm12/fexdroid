@@ -2,7 +2,6 @@ package ro.cobrabm.fexdroid
 
 import android.system.ErrnoException
 import android.system.Os
-import android.system.OsConstants
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -69,8 +68,9 @@ object GameRootfs {
         val platform = platform(env) ?: return false.also { log("Game environment: Steam has not downloaded the sniper runtime yet.") }
         val started = System.currentTimeMillis()
         log("Game environment: building from ${platform.name} …")
+        recoverRootTree(root(env))
         val tmp = File(env.files, "sniper-rootfs.new")
-        deleteTree(tmp)
+        deleteRootTree(tmp)
         val usr = File(tmp, "usr").apply { mkdirs() }
         var files = 0; var links = 0; var bytes = 0L
         GZIPInputStream(FileInputStream(File(platform, "usr-mtree.txt.gz"))).bufferedReader(Charsets.ISO_8859_1).useLines { lines ->
@@ -118,8 +118,7 @@ object GameRootfs {
         File(tmp, ".complete").writeText(stamp(env, platform) + "\n")
 
         val root = root(env)
-        deleteTree(root)
-        if (!tmp.renameTo(root)) throw IllegalStateException("cannot move ${tmp.name} into place")
+        replaceRootTree(tmp, root)
         env.writeIdentityFiles() // resolv.conf, hosts
         log("Game environment: done. $files files, $links links, ${bytes shr 20} MB, " +
             "$replaced libraries replaced, ${(System.currentTimeMillis() - started) / 1000} s.")
@@ -135,7 +134,7 @@ object GameRootfs {
                     .firstOrNull { it.exists() }?.canonicalFile ?: continue
                 val dest = File(usr, "lib/$triplet/$name")
                 dest.parentFile?.mkdirs()
-                deleteTree(dest) // Usually a symlink to the runtime's own version.
+                deleteRootTree(dest) // Usually a symlink to the runtime's own version.
                 copy(src, dest)
                 chmod(dest, MODE_755)
                 n++
@@ -149,7 +148,7 @@ object GameRootfs {
             val f = File(usr, link)
             if (!File(f.parentFile, target).exists()) continue
             f.parentFile?.mkdirs()
-            deleteTree(f)
+            deleteRootTree(f)
             Os.symlink(target, f.path)
         }
         return n
@@ -181,16 +180,13 @@ object GameRootfs {
         FileInputStream(src).channel.use { i -> FileOutputStream(dest).channel.use { o ->
             var pos = 0L
             val size = i.size()
-            while (pos < size) pos += i.transferTo(pos, size - pos, o)
+            while (pos < size) {
+                val n = i.transferTo(pos, size - pos, o)
+                if (n <= 0) throw java.io.IOException("copy stalled at $pos of $size bytes: $src")
+                pos += n
+            }
             size
         } }
 
     private fun chmod(f: File, mode: Int) = try { Os.chmod(f.path, mode) } catch (_: ErrnoException) {}
-
-    /** Recursive delete that never follows symlinks (File.deleteRecursively does). */
-    private fun deleteTree(f: File) {
-        val st = try { Os.lstat(f.path) } catch (_: ErrnoException) { return }
-        if (OsConstants.S_ISDIR(st.st_mode)) f.listFiles()?.forEach(::deleteTree)
-        f.delete()
-    }
 }
