@@ -66,45 +66,52 @@ object GameRootfs {
     @Synchronized
     fun build(env: LinuxEnv, log: (String) -> Unit): Boolean {
         val platform = platform(env) ?: return false.also { log("Game environment: Steam has not downloaded the sniper runtime yet.") }
-        val started = System.currentTimeMillis()
-        log("Game environment: building from ${platform.name} …")
         recoverRootTree(root(env))
         val tmp = File(env.files, "sniper-rootfs.new")
         deleteRootTree(tmp)
+        try {
+            return deploy(env, platform, tmp, log)
+        } catch (failure: Exception) {
+            try { deleteRootTree(tmp) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+            throw failure
+        }
+    }
+
+    private fun deploy(env: LinuxEnv, platform: File, tmp: File, log: (String) -> Unit): Boolean {
+        val depot = File(platform, "files")
+        val started = System.currentTimeMillis()
+        log("Game environment: building from ${platform.name} …")
         val usr = File(tmp, "usr").apply { mkdirs() }
         var files = 0; var links = 0; var bytes = 0L
         GZIPInputStream(FileInputStream(File(platform, "usr-mtree.txt.gz"))).bufferedReader(Charsets.ISO_8859_1).useLines { lines ->
             for (line in lines) {
-                if (line.isBlank() || line.startsWith("#")) continue
-                val tok = line.split(' ')
-                val path = unescape(tok[0])
-                if (path == ".") continue
-                val attr = tok.drop(1).mapNotNull { t -> t.indexOf('=').takeIf { it > 0 }?.let { t.substring(0, it) to t.substring(it + 1) } }.toMap()
+                val entry = Mtree.parse(line) ?: continue
                 // The runtime keeps /etc under its /usr (files/etc), but it is /etc in the container,
                 // and its relative symlinks (os-release -> ../usr/lib/os-release) count on that.
-                val rel = path.removePrefix("./")
+                val rel = entry.path
                 val dest = if (rel == "etc" || rel.startsWith("etc/")) inside(tmp, rel) else inside(usr, rel)
-                when (attr["type"]) {
+                when (entry.type) {
                     "dir" -> dest.mkdirs()
                     "link" -> {
                         dest.parentFile?.mkdirs()
-                        Os.symlink(unescape(attr["link"] ?: continue), dest.path)
+                        Os.symlink(requireNotNull(entry.link), dest.path)
                         links++
                     }
                     "file" -> {
                         dest.parentFile?.mkdirs()
-                        if (attr["size"] == "0") {
-                            dest.createNewFile() // The depot does not store empty files.
+                        if (entry.size == 0L) {
+                            if (!dest.createNewFile()) throw java.io.IOException("cannot create $dest")
                         } else {
-                            val src = inside(File(platform, "files"), unescape(attr["contents"] ?: path).removePrefix("./"))
-                            bytes += copy(src, dest)
+                            val src = inside(depot, entry.contents ?: rel)
+                            bytes += copy(src, dest, entry.size)
                         }
-                        chmod(dest, if ((attr["mode"]?.toIntOrNull(8) ?: 0) and EXEC_BITS != 0) MODE_755 else MODE_644)
+                        chmod(dest, if (entry.mode and EXEC_BITS != 0) MODE_755 else MODE_644)
                         if (++files % 2000 == 0) log("Game environment: $files files …")
                     }
                 }
             }
         }
+        if (files == 0) throw java.io.IOException("empty Steam runtime manifest")
         // The usual merged-/usr layout around it, plus the places programs write to.
         for (d in listOf("bin", "sbin", "lib", "lib32", "lib64", "libx32")) {
             if (File(usr, d).exists()) Os.symlink("usr/$d", File(tmp, d).path)
@@ -154,32 +161,17 @@ object GameRootfs {
         return n
     }
 
-    /** mtree writes bytes outside printable ASCII (and spaces) as \ooo; names are UTF-8. */
-    private fun unescape(s: String): String {
-        if ('\\' !in s) return String(s.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
-        val out = java.io.ByteArrayOutputStream(s.length)
-        var i = 0
-        while (i < s.length) {
-            val c = s[i]
-            if (c == '\\' && i + 3 < s.length && s.substring(i + 1, i + 4).all { it in '0'..'7' }) {
-                out.write(s.substring(i + 1, i + 4).toInt(8)); i += 4
-            } else {
-                out.write(c.code); i++
-            }
-        }
-        return String(out.toByteArray(), Charsets.UTF_8)
-    }
-
     /** [rel] below [base], refusing anything that would leave it. */
     private fun inside(base: File, rel: String): File {
         require(rel.isNotEmpty() && !rel.startsWith("/") && rel.split('/').none { it == ".." }) { "bad path in mtree: $rel" }
         return File(base, rel)
     }
 
-    private fun copy(src: File, dest: File): Long =
+    private fun copy(src: File, dest: File, expected: Long? = null): Long =
         FileInputStream(src).channel.use { i -> FileOutputStream(dest).channel.use { o ->
             var pos = 0L
             val size = i.size()
+            if (expected != null && size != expected) throw java.io.IOException("size mismatch for $src: expected $expected, found $size")
             while (pos < size) {
                 val n = i.transferTo(pos, size - pos, o)
                 if (n <= 0) throw java.io.IOException("copy stalled at $pos of $size bytes: $src")
