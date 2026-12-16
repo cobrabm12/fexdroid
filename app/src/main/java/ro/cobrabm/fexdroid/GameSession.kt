@@ -318,30 +318,27 @@ object GameSession {
                 // itself, holds 0.4 GB for as long as Steam runs (NOTES N-046).
                 val extra = if (game != Game.STEAM || !loggedIn) emptyList()
                     else if (AppSettings.steamBigPicture) listOf("-gamepadui") else listOf("steam://nav/games")
+                // Clear only the previous session's marker. The entry point can create
+                // its request before launch() returns.
+                val request = GameRootfs.request(env)
+                synchronized(this) {
+                    if (gen != generation) return@thread
+                    request.delete()
+                }
                 val p = xs.launch(game.tag, game.argv(env) + extra)
                 // Stop must not slip between the generation check and monitor startup.
                 val started = synchronized(this) {
                     if (gen != generation) false else {
                         if (AppSettings.threadPlacement) ThreadTuner.start(env.files)
                         MemoryWatch.start(::append)
+                        rootfsRequests.start(request) { log ->
+                            GameRootfs.build(env, log)
+                        }
                         state = SessionState.Running(game, System.currentTimeMillis())
                         true
                     }
                 }
                 if (!started) return@thread xs.stopAll()
-                // A game started in the session that installed it: the entry point asks for
-                // the rootfs (tools/steam/_v2-entry-point) and waits until the request is gone.
-                thread(name = "game-rootfs", isDaemon = true) {
-                    val request = GameRootfs.request(env)
-                    request.delete()
-                    while (current() && p.isAlive) {
-                        if (request.exists()) {
-                            runCatching { GameRootfs.build(env, ::append) }.onFailure { append("Game environment: error: $it") }
-                            request.delete()
-                        }
-                        Thread.sleep(1000)
-                    }
-                }
                 val code = p.waitFor()
                 synchronized(this) {
                     if (gen == generation && state is SessionState.Running) {
@@ -372,7 +369,10 @@ object GameSession {
         return null
     }
 
+    private val rootfsRequests = RootfsRequests(::append)
+
     private fun stopMonitors() {
+        rootfsRequests.stop()
         ThreadTuner.stop()
         MemoryWatch.stop()
     }
