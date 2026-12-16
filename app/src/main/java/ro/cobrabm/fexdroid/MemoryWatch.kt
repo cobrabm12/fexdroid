@@ -4,7 +4,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.File
-import kotlin.concurrent.thread
 
 /**
  * Memory, the resource a big game runs out of first on a phone (NOTES N-042, N-044).
@@ -23,7 +22,7 @@ object MemoryWatch {
     private const val LOW_SWAP_KB = 600L * 1024
     private const val PERIODS = 3
 
-    @Volatile private var generation = 0
+    private val worker = SessionWorker("memory-watch")
 
     /** True while memory is about to run out. Compose state: the player shows a warning. */
     var low by mutableStateOf(false); private set
@@ -56,33 +55,34 @@ object MemoryWatch {
     }
 
     fun start(log: (String) -> Unit) {
-        val mine = ++generation
-        thread(name = "memory-watch", isDaemon = true) {
+        stop()
+        last = ""
+        worker.start {
             var under = 0
             var told = false
-            try {
-                while (generation == mine) {
-                    Thread.sleep(PERIOD_MS)
-                    if (generation != mine) break
-                    val m = meminfo()
-                    val available = m["MemAvailable"] ?: continue
-                    val swapTotal = m["SwapTotal"] ?: 0
-                    val swapFree = m["SwapFree"] ?: 0
-                    last = "${available shr 10} MB available, ${swapFree shr 10} of ${swapTotal shr 10} MB swap free" +
-                        (m["GPUTotalUsed"]?.let { ", ${it shr 10} MB video memory in use" } ?: "")
-                    // A phone without swap has only the first sign.
-                    val tight = available < LOW_KB || (swapTotal > 0 && swapFree < LOW_SWAP_KB)
-                    under = if (tight) under + 1 else 0
+            while (worker.current()) {
+                Thread.sleep(PERIOD_MS)
+                if (!worker.current()) break
+                val m = meminfo()
+                val available = m["MemAvailable"] ?: continue
+                val swapTotal = m["SwapTotal"] ?: 0
+                val swapFree = m["SwapFree"] ?: 0
+                val sample = "${available shr 10} MB available, ${swapFree shr 10} of ${swapTotal shr 10} MB swap free" +
+                    (m["GPUTotalUsed"]?.let { ", ${it shr 10} MB video memory in use" } ?: "")
+                val tight = available < LOW_KB || (swapTotal > 0 && swapFree < LOW_SWAP_KB)
+                under = if (tight) under + 1 else 0
+                worker.publish {
+                    last = sample
                     low = under >= PERIODS
-                    if (low && !told) { told = true; log("Memory is running out: $last") }
+                    if (low && !told) { told = true; log("Memory is running out: $sample") }
                     if (under == 0) told = false
                 }
-            } catch (_: InterruptedException) {
-            } finally {
-                if (generation == mine) low = false
             }
         }
     }
 
-    fun stop() { generation++; low = false }
+    fun stop() {
+        worker.stop()
+        low = false
+    }
 }

@@ -4,7 +4,6 @@ import android.os.Process
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
-import kotlin.concurrent.thread
 
 /** JNI bindings to cpp/sched.c. */
 object Sched {
@@ -44,7 +43,7 @@ object ThreadTuner {
     private const val STABLE = 3
     private const val EVERYTHING_EVERY = 5 // periods
 
-    @Volatile private var generation = 0
+    private val worker = SessionWorker("thread-tuner")
     @Volatile var status = ""; private set
 
     /** Masks: [fast] one core of the fastest kind, [big] every core that is not a small one. */
@@ -70,9 +69,8 @@ object ThreadTuner {
     }
 
     fun start(files: File) {
-        val mine = ++generation
-        val cores = cores() ?: return
-        thread(name = "thread-tuner", isDaemon = true) {
+        worker.start monitor@{
+            val cores = cores() ?: return@monitor
             val ticks = CpuTicks()
             val hz = Os.sysconf(OsConstants._SC_CLK_TCK).takeIf { it > 0 } ?: 100L
             var lastSample = System.nanoTime()
@@ -89,9 +87,9 @@ object ThreadTuner {
             var active = false
             var mode = ""
             try {
-                while (generation == mine) {
+                while (worker.current()) {
                     Thread.sleep(PERIOD_MS)
-                    if (generation != mine) break
+                    if (!worker.current()) break
                     val wantedMode = File(files, "tuner.txt").takeIf { it.isFile }?.runCatching { readText().trim() }?.getOrNull()
                         ?.takeIf { it in setOf("off", "pin", "big") || masks(it, cores) != null } ?: "big"
                     if (wantedMode != mode) {
@@ -130,7 +128,6 @@ object ThreadTuner {
                         "$mode: thread $owner (${name(owner)}) alone on core " +
                             "${java.lang.Long.numberOfTrailingZeros(cores.fast)}, ${(share * 100).toInt()}%"
                 }
-            } catch (_: InterruptedException) {
             } finally {
                 if (active) place(uid, -1, -1, cores, "off")
                 status = ""
@@ -138,7 +135,7 @@ object ThreadTuner {
         }
     }
 
-    fun stop() { generation++ }
+    fun stop() = worker.stop()
 
     private fun pids(uid: Int): List<Int> = File("/proc").list()?.mapNotNull { it.toIntOrNull() }
         ?.filter { File("/proc/$it").runCatching { android.system.Os.stat(path).st_uid == uid }.getOrDefault(false) }.orEmpty()

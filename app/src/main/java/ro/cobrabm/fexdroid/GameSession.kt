@@ -262,8 +262,16 @@ object GameSession {
         val previous = stopping
         thread(name = "game-start") {
             fun current() = synchronized(this) { gen == generation }
-            fun step(s: StartStep) { if (current()) state = SessionState.Starting(game, s) }
-            fun fail(msg: String) { append(msg); if (current()) state = SessionState.Failed(game, msg) }
+            fun step(s: StartStep) = synchronized(this) {
+                if (gen == generation) state = SessionState.Starting(game, s)
+            }
+            fun fail(msg: String) = synchronized(this) {
+                if (gen == generation) {
+                    stopMonitors()
+                    append(msg)
+                    state = SessionState.Failed(game, msg)
+                }
+            }
             try {
                 previous?.join()
                 if (game == Game.DOTA && !File(env.steamLibrary, "steamapps/common/dota 2 beta/game/dota.sh").exists())
@@ -311,10 +319,16 @@ object GameSession {
                 val extra = if (game != Game.STEAM || !loggedIn) emptyList()
                     else if (AppSettings.steamBigPicture) listOf("-gamepadui") else listOf("steam://nav/games")
                 val p = xs.launch(game.tag, game.argv(env) + extra)
-                if (!current()) return@thread xs.stopAll()
-                state = SessionState.Running(game, System.currentTimeMillis())
-                if (AppSettings.threadPlacement) ThreadTuner.start(env.files)
-                MemoryWatch.start(::append)
+                // Stop must not slip between the generation check and monitor startup.
+                val started = synchronized(this) {
+                    if (gen != generation) false else {
+                        if (AppSettings.threadPlacement) ThreadTuner.start(env.files)
+                        MemoryWatch.start(::append)
+                        state = SessionState.Running(game, System.currentTimeMillis())
+                        true
+                    }
+                }
+                if (!started) return@thread xs.stopAll()
                 // A game started in the session that installed it: the entry point asks for
                 // the rootfs (tools/steam/_v2-entry-point) and waits until the request is gone.
                 thread(name = "game-rootfs", isDaemon = true) {
@@ -329,7 +343,12 @@ object GameSession {
                     }
                 }
                 val code = p.waitFor()
-                if (current() && state is SessionState.Running) state = SessionState.Exited(game, code)
+                synchronized(this) {
+                    if (gen == generation && state is SessionState.Running) {
+                        stopMonitors()
+                        state = SessionState.Exited(game, code)
+                    }
+                }
             } catch (t: Throwable) {
                 fail(str(R.string.fail_error, t.toString()))
             }
@@ -353,11 +372,17 @@ object GameSession {
         return null
     }
 
-    /** Stops the game, audio and X server; back to Idle. */
-    fun stop() {
-        synchronized(this) { generation++ }
+    private fun stopMonitors() {
         ThreadTuner.stop()
         MemoryWatch.stop()
+    }
+
+    /** Stops the game, audio and X server; back to Idle. */
+    fun stop() {
+        synchronized(this) {
+            generation++
+            stopMonitors()
+        }
         Gamepads.stop()
         DisplayBridge.stop()
         bridgeOn = false
