@@ -55,7 +55,28 @@ object XInput {
 object AudioBridge {
     init { System.loadLibrary("fxio") }
 
-    @JvmStatic external fun start(fifo: String): String
+    @JvmStatic private external fun startNative(fifo: String): Boolean
+    @JvmStatic private external fun stopNative()
+
+    // A previous session's log reader may observe its exit after a new start.
+    // Only the PulseAudio process that owns the worker can retire it.
+    private var owner: Process? = null
+
+    @Synchronized fun start(process: Process, fifo: String): Boolean {
+        if (owner === process) return true
+        if (owner != null) stopNative()
+        owner = null
+        if (!startNative(fifo)) return false
+        owner = process
+        return true
+    }
+
+    @Synchronized fun stop(process: Process) {
+        if (owner !== process) return
+        stopNative()
+        owner = null
+    }
+
     @JvmStatic external fun frames(): Long
     /** Gaps in the sound (output underruns) since the stream was opened. */
     @JvmStatic external fun gaps(): Int

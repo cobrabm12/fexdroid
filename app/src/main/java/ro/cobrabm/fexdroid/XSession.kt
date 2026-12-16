@@ -113,7 +113,6 @@ class XSession(
         if (pulse?.isAlive == true) return true
         val fifo = File(audioFifo)
         if (!fifo.exists()) android.system.Os.mkfifo(fifo.path, 384 /* 0600 */)
-        log(AudioBridge.start(fifo.path))
         val modules = File(env.root, "usr/lib").listFiles { f -> f.name.startsWith("pulse-") }
             ?.firstOrNull()?.let { File(it, "modules") }
             ?: run { log("PulseAudio modules not found in rootfs"); return false }
@@ -130,14 +129,29 @@ class XSession(
             // directly (no fxpath). Only for Xvfb: x86 clients must keep their own Mesa.
             put("LIBGL_DRIVERS_PATH", "${env.root}/usr/lib/aarch64-linux-gnu/dri")
         }
-        val p = pb.start()
-        pulse = p
+        val p = synchronized(procLock) {
+            val process = pb.start()
+            if (!AudioBridge.start(process, fifo.path)) {
+                process.destroy()
+                log("Cannot start the audio worker")
+                return false
+            }
+            pulse = process
+            process
+        }
         thread(name = "pulse-log", isDaemon = true) {
             p.forEachOutputLine { log("[pulse] $it") }
-            log("[pulse] exit ${p.waitFor()}")
+            val code = p.waitFor()
+            AudioBridge.stop(p)
+            log("[pulse] exit $code")
         }
-        for (i in 0 until 50) { if (File(pulseSocket).exists()) return true; Thread.sleep(100) }
-        return File(pulseSocket).exists()
+        val socket = File(pulseSocket)
+        for (i in 0 until 50) {
+            if (pulse !== p || !p.isAlive) return false
+            if (socket.exists()) return true
+            Thread.sleep(100)
+        }
+        return pulse === p && p.isAlive && socket.exists()
     }
 
     /** Starts a client on this display; its output goes to the log. Returns the process. */
@@ -163,6 +177,7 @@ class XSession(
     fun stopAll() {
         val procs = synchronized(procLock) {
             val all = clients.toList() + listOfNotNull(pulse, xvfb)
+            pulse?.let(AudioBridge::stop)
             clients.clear()
             xvfb = null
             pulse = null

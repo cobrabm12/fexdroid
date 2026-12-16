@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <jni.h>
 #include <pthread.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -33,6 +35,8 @@
 static struct {
     char fifo[512];
     pthread_t thread;
+    int wake;
+    int64_t retry_at;
     atomic_bool running;
     atomic_long frames;
     atomic_int xruns; // Gaps in the output since the stream was opened.
@@ -44,19 +48,19 @@ static struct {
 // is a run of zero samples, 3 to 150 ms long, with sound right before and right after it;
 // music and effects do not contain exact zeros for that long. Counted here so that a change
 // (buffer sizes, the game's own settings) can be judged without listening.
-static void count_holes(const int16_t *pcm, size_t frames) {
-    static size_t zeros;       // Length of the current run of silent frames.
-    static bool sound_before;  // There was sound before that run.
+struct silence { size_t zeros; bool sound_before; };
+
+static void count_holes(struct silence *s, const int16_t *pcm, size_t frames) {
     for (size_t i = 0; i < frames; i++) {
         if (pcm[2 * i] == 0 && pcm[2 * i + 1] == 0) {
-            zeros++;
+            s->zeros++;
             continue;
         }
-        if (sound_before && zeros >= RATE * 3 / 1000 && zeros <= RATE * 150 / 1000) atomic_fetch_add(&a.holes, 1);
-        zeros = 0;
-        sound_before = true;
+        if (s->sound_before && s->zeros >= RATE * 3 / 1000 && s->zeros <= RATE * 150 / 1000) atomic_fetch_add(&a.holes, 1);
+        s->zeros = 0;
+        s->sound_before = true;
     }
-    if (zeros > RATE * 150 / 1000) sound_before = false; // A pause, not a hole.
+    if (s->zeros > RATE * 150 / 1000) s->sound_before = false; // A pause, not a hole.
 }
 
 static AAudioStream *open_stream(void) {
@@ -88,15 +92,14 @@ static AAudioStream *open_stream(void) {
 // Only the pump owns the stream after startup. Drain the FIFO during an outage
 // so the game cannot block, and retry once per second while audio is arriving.
 static void play_frames(const uint8_t *buf, int32_t frames) {
-    static int64_t retry_at;
     if (!a.stream) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         int64_t ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-        if (ms < retry_at) return;
+        if (ms < a.retry_at) return;
         a.stream = open_stream();
         if (!a.stream) {
-            retry_at = ms + 1000;
+            a.retry_at = ms + 1000;
             return;
         }
     }
@@ -118,23 +121,34 @@ static void play_frames(const uint8_t *buf, int32_t frames) {
 
 static void *pump(void *arg) {
     (void)arg;
+    pthread_setname_np(pthread_self(), "fx-audio");
+    struct pollfd fds[2] = { { a.wake, POLLIN, 0 }, { -1, POLLIN, 0 } };
     _Alignas(int16_t) uint8_t buf[FRAME_BYTES * 1024];
     while (atomic_load(&a.running)) {
-        // Blocks until PulseAudio opens the FIFO for writing; reopen when it closes.
-        int fd = open(a.fifo, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) { LOGE("open %s: %s", a.fifo, strerror(errno)); sleep(1); continue; }
+        // Nonblocking open lets stop wake us even if PulseAudio never started.
+        int fd = open(a.fifo, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) {
+            LOGE("open %s: %s", a.fifo, strerror(errno));
+            poll(fds, 1, 1000);
+            continue;
+        }
+        fds[1].fd = fd;
+        struct silence silence = {0};
         int pipe_bytes = fcntl(fd, F_SETPIPE_SZ, FIFO_BYTES);
         LOGI("FIFO opened (%d bytes), streaming", pipe_bytes);
         size_t have = 0; // A new writer starts on a frame boundary.
         long reported = atomic_load(&a.frames);
-        for (;;) {
+        while (atomic_load(&a.running)) {
+            int ready = poll(fds, 2, -1);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready < 0 || fds[0].revents) break;
             ssize_t n = read(fd, buf + have, sizeof buf - have);
-            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             if (n <= 0) break;  // writer closed (or error): reopen
             have += (size_t)n;
             size_t whole = have / FRAME_BYTES;
             if (whole) {
-                count_holes((const int16_t *)buf, whole);
+                count_holes(&silence, (const int16_t *)buf, whole);
                 play_frames(buf, (int32_t)whole);
                 long total = atomic_load(&a.frames);
                 if (total - reported >= 30L * RATE) {
@@ -146,34 +160,58 @@ static void *pump(void *arg) {
             size_t used = whole * FRAME_BYTES;
             have -= used;
             if (have && used) memmove(buf, buf + used, have);
-            if (!atomic_load(&a.running)) break;
         }
         close(fd);
+        if (a.stream) {
+            AAudioStream_close(a.stream);
+            a.stream = NULL;
+        }
     }
     return NULL;
 }
 
-JNIEXPORT jstring JNICALL
-Java_ro_cobrabm_fexdroid_AudioBridge_start(JNIEnv *env, jclass cls, jstring fifo) {
-    (void)cls;
-    if (atomic_load(&a.running)) return (*env)->NewStringUTF(env, "audio bridge already running");
-    const char *f = (*env)->GetStringUTFChars(env, fifo, NULL);
-    snprintf(a.fifo, sizeof a.fifo, "%s", f);
-    (*env)->ReleaseStringUTFChars(env, fifo, f);
-    a.stream = open_stream();
-    char msg[600];
-    if (a.stream)
-        snprintf(msg, sizeof msg, "audio bridge: %s -> AAudio %d Hz", a.fifo, AAudioStream_getSampleRate(a.stream));
-    else
-        snprintf(msg, sizeof msg, "AAudio unavailable, retrying when sound arrives");
+// AudioBridge serializes start and stop. The worker alone owns AAudio, and
+// opens it lazily on the first complete frame from PulseAudio.
+static bool start_audio(const char *fifo) {
+    if (atomic_load(&a.running) || strlen(fifo) >= sizeof a.fifo) return false;
+    a.wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (a.wake < 0) return false;
+    strcpy(a.fifo, fifo);
+    a.retry_at = 0;
+    atomic_store(&a.frames, 0);
+    atomic_store(&a.xruns, 0);
+    atomic_store(&a.holes, 0);
     atomic_store(&a.running, true);
     if (pthread_create(&a.thread, NULL, pump, NULL) != 0) {
-        if (a.stream) AAudioStream_close(a.stream);
-        a.stream = NULL;
+        close(a.wake);
         atomic_store(&a.running, false);
-        return (*env)->NewStringUTF(env, "audio thread could not start");
+        return false;
     }
-    return (*env)->NewStringUTF(env, msg);
+    return true;
+}
+
+static void stop_audio(void) {
+    if (!atomic_exchange(&a.running, false)) return;
+    uint64_t one = 1;
+    while (write(a.wake, &one, sizeof one) < 0 && errno == EINTR) {}
+    pthread_join(a.thread, NULL);
+    close(a.wake);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ro_cobrabm_fexdroid_AudioBridge_startNative(JNIEnv *env, jclass cls, jstring fifo) {
+    (void)cls;
+    const char *path = (*env)->GetStringUTFChars(env, fifo, NULL);
+    if (!path) return JNI_FALSE;
+    bool ok = start_audio(path);
+    (*env)->ReleaseStringUTFChars(env, fifo, path);
+    return ok;
+}
+
+JNIEXPORT void JNICALL
+Java_ro_cobrabm_fexdroid_AudioBridge_stopNative(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    stop_audio();
 }
 
 JNIEXPORT jlong JNICALL
