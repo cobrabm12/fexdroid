@@ -7,6 +7,7 @@ object XInput {
     init { System.loadLibrary("fxio") }
 
     @JvmStatic external fun connect(display: Int): String
+    @JvmStatic external fun connected(): Boolean
     @JvmStatic external fun key(keycode: Int, down: Boolean)
     @JvmStatic external fun button(button: Int, down: Boolean)
     @JvmStatic external fun moveTo(x: Int, y: Int)

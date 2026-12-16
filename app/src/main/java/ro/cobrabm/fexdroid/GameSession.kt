@@ -291,7 +291,14 @@ object GameSession {
                 step(StartStep.DISPLAY)
                 if (!xs.startX()) return@thread fail(str(R.string.fail_display))
                 if (!current()) return@thread xs.stopAll()
-                attachBridge()
+                // Keep the handshake off the UI thread and outside the surface lock.
+                // A failed XTEST setup must not leave the player running without controls.
+                if (!xs.connectInput()) return@thread fail(str(R.string.fail_input))
+                synchronized(this) {
+                    if (generation != gen) return@thread
+                    inputReady = true
+                    attachBridge()
+                }
                 step(StartStep.AUDIO)
                 if (!xs.startAudio()) append("Sound did not start; going on without it.")
                 if (!current()) return@thread xs.stopAll()
@@ -392,9 +399,5 @@ object GameSession {
         if (bridgeOn || xs.shmid < 0) return
         append(DisplayBridge.start(s, xs.fxshmSocket, xs.shmid, AppSettings.fps, xs.presentSocket))
         bridgeOn = true
-        if (!inputReady) {
-            append(XInput.connect(0))
-            inputReady = true
-        }
     }
 }

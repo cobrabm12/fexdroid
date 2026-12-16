@@ -39,6 +39,7 @@
     <string name="error_no_internet">Nu există conexiune la internet.</string>
     <string name="error_no_internet_long">Nu există conexiune la internet. Pornește Wi-Fi sau datele mobile și încearcă din nou.</string>
     <string name="error_no_space">Nu mai este loc pe telefon: sunt necesari cam 700 MB liberi.</string>
+    <string name="fail_input">Nu s-au putut conecta tastatura și mouse-ul la ecranul virtual.</string>
     <string name="fail_display">Ecranul virtual (Xvfb) nu a pornit.</string>
     <string name="fail_dota_missing">Dota 2 nu este instalat pe telefon. Instalează-l din Steam.</string>
     <string name="fail_error">Eroare: %1$s</string>

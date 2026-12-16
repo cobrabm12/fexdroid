@@ -56,8 +56,11 @@ fun DisplayScreen(autoAction: String?) {
         if (!session.startX()) { append("Xvfb did not report a framebuffer (see the log)."); return@thread }
         val h = holder ?: run { append("The surface is not ready."); return@thread }
         append(DisplayBridge.start(h.surface, session.fxshmSocket, session.shmid, AppSettings.fps, session.presentSocket))
-        append(XInput.connect(0))
-        view?.post { view?.inputEnabled = true; view?.requestFocus() }
+        val ready = session.connectInput()
+        view?.post {
+            view?.inputEnabled = ready
+            if (ready) view?.requestFocus()
+        }
     }
 
     /** Phase 5: Steam client under FEX (tools/steam/fexdroid-steam.sh). */

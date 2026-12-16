@@ -39,6 +39,7 @@
     <string name="error_no_internet">No internet connection.</string>
     <string name="error_no_internet_long">No internet connection. Switch on Wi-Fi or mobile data and try again.</string>
     <string name="error_no_space">The phone is out of space: about 700 MB must be free.</string>
+    <string name="fail_input">Could not connect the keyboard and mouse to the virtual screen.</string>
     <string name="fail_display">The virtual screen (Xvfb) did not start.</string>
     <string name="fail_dota_missing">Dota 2 is not installed on the phone. Install it from Steam.</string>
     <string name="fail_error">Error: %1$s</string>

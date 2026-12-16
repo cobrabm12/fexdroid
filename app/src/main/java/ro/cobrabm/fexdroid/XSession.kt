@@ -93,6 +93,17 @@ class XSession(
         return shmid >= 0
     }
 
+    /** Xvfb can report a shmid before the X socket is ready. Run off the UI thread. */
+    fun connectInput(): Boolean {
+        repeat(3) { attempt ->
+            if (attempt > 0) Thread.sleep(100L * attempt)
+            if (!running) return false
+            log(XInput.connect(0))
+            if (XInput.connected()) return true
+        }
+        return false
+    }
+
     /**
      * Phase 4 audio: PulseAudio (rootfs) -> module-pipe-sink FIFO -> AudioBridge -> AAudio.
      * Modules are dlopen()ed from a compiled-in /usr path, hence --dl-search-path.

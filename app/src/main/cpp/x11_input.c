@@ -6,7 +6,8 @@
 //   XTestFakeInput (key / button / motion, absolute or relative)
 #include <android/log.h>
 #include <errno.h>
-#include <fcntl.h>
+#include <poll.h>
+#include <time.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -29,11 +30,27 @@ static struct {
     pthread_mutex_t lock;
 } x = { .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER };
 
-static int read_full(int fd, void *buf, size_t n) {
+// A server can advertise its framebuffer before it can process X requests.
+// Limit the entire handshake, including partial replies, to one deadline.
+#define SETUP_TIMEOUT_MS 2000
+
+static int64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int read_full(int fd, void *buf, size_t n, int64_t deadline) {
     uint8_t *p = buf;
     while (n) {
+        int64_t left = deadline - now_ms();
+        if (left <= 0) return -1;
+        struct pollfd f = {fd, POLLIN, 0};
+        int ready = poll(&f, 1, (int)left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return -1;
         ssize_t r = read(fd, p, n);
-        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (r <= 0) return -1;
         p += r;
         n -= (size_t)r;
@@ -41,16 +58,11 @@ static int read_full(int fd, void *buf, size_t n) {
     return 0;
 }
 
+// Setup sends just two tiny requests, each on an otherwise empty socket.
 static int write_full(int fd, const void *buf, size_t n) {
-    const uint8_t *p = buf;
-    while (n) {
-        ssize_t r = send(fd, p, n, MSG_NOSIGNAL);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return -1;
-        p += r;
-        n -= (size_t)r;
-    }
-    return 0;
+    ssize_t r;
+    do { r = send(fd, buf, n, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
+    return r == (ssize_t)n ? 0 : -1;
 }
 
 // Replies/errors/events we don't care about would pile up in the socket; drop them.
@@ -60,7 +72,12 @@ static void drain(void) {
 }
 
 static int x_connect(int display, char *err, size_t errlen) {
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int64_t deadline = now_ms() + SETUP_TIMEOUT_MS;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        snprintf(err, errlen, "X input socket: %s", strerror(errno));
+        return -1;
+    }
     struct sockaddr_un sa = { .sun_family = AF_UNIX };
     // Abstract socket "@/tmp/.X11-unix/X<n>": Xvfb creates it even without /tmp.
     int n = snprintf(sa.sun_path + 1, sizeof sa.sun_path - 1, "/tmp/.X11-unix/X%d", display);
@@ -73,42 +90,51 @@ static int x_connect(int display, char *err, size_t errlen) {
     // Setup request: little-endian, protocol 11.0, no authorization (Xvfb -ac).
     uint8_t setup[12] = { 'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     uint8_t head[8];
-    if (write_full(fd, setup, sizeof setup) || read_full(fd, head, sizeof head)) {
+    if (write_full(fd, setup, sizeof setup) || read_full(fd, head, sizeof head, deadline)) {
         snprintf(err, errlen, "X setup I/O failed");
         close(fd);
         return -1;
     }
     uint16_t extra_words = (uint16_t)(head[6] | head[7] << 8);
     uint8_t body[65536];
-    if ((size_t)extra_words * 4 > sizeof body || read_full(fd, body, (size_t)extra_words * 4)) {
+    const size_t size = (size_t)extra_words * 4;
+    if (size > sizeof body || read_full(fd, body, size, deadline)) {
         snprintf(err, errlen, "X setup reply too large/short");
         close(fd);
         return -1;
     }
     if (head[0] != 1) {
-        snprintf(err, errlen, "X setup refused: %.*s", head[1], body);
+        snprintf(err, errlen, "X setup refused: %.*s", (int)(head[1] < size ? head[1] : size), body);
+        close(fd);
+        return -1;
+    }
+    if (size < 32 || !body[20]) {
+        snprintf(err, errlen, "X setup has no screen");
         close(fd);
         return -1;
     }
     uint16_t vendor_len = (uint16_t)(body[16] | body[17] << 8);
     uint8_t nformats = body[21];
     size_t off = 32 + ((vendor_len + 3u) & ~3u) + 8u * nformats;
-    memcpy(&x.root, body + off, 4);  // first SCREEN: root window id
-    x.fd = fd;
+    if (off + sizeof x.root > size) {
+        snprintf(err, errlen, "X setup screen truncated");
+        close(fd);
+        return -1;
+    }
 
     // QueryExtension("XTEST")
     const char name[] = "XTEST";
     uint8_t q[16] = { 98, 0, 4, 0, 5, 0, 0, 0 };
     memcpy(q + 8, name, 5);
     uint8_t rep[32];
-    if (write_full(fd, q, sizeof q) || read_full(fd, rep, sizeof rep) || rep[0] != 1 || !rep[8]) {
+    if (write_full(fd, q, sizeof q) || read_full(fd, rep, sizeof rep, deadline) || rep[0] != 1 || !rep[8]) {
         snprintf(err, errlen, "XTEST extension not available");
         close(fd);
-        x.fd = -1;
         return -1;
     }
+    memcpy(&x.root, body + off, sizeof x.root);
+    x.fd = fd;
     x.xtest_opcode = rep[9];
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     snprintf(err, errlen, "X input connected: root=0x%x xtest=%u", x.root, x.xtest_opcode);
     return 0;
 }
@@ -116,7 +142,6 @@ static int x_connect(int display, char *err, size_t errlen) {
 // XTestFakeInput: 36-byte request (xtestproto.h, xXTestFakeInputReq).
 static void fake_input(uint8_t type, uint8_t detail, int16_t rx, int16_t ry) {
     uint8_t r[36] = { 0 };
-    r[0] = x.xtest_opcode;
     r[1] = 2;       // X_XTestFakeInput
     r[2] = 9;       // length in 4-byte units
     r[4] = type;
@@ -126,6 +151,7 @@ static void fake_input(uint8_t type, uint8_t detail, int16_t rx, int16_t ry) {
     memcpy(r + 26, &ry, 2);
     pthread_mutex_lock(&x.lock);
     if (x.fd >= 0) {
+        r[0] = x.xtest_opcode;
         // Non-blocking socket: retry briefly if the server is slow to read.
         const uint8_t *p = r;
         size_t n = sizeof r;
@@ -153,6 +179,15 @@ Java_ro_cobrabm_fexdroid_XInput_connect(JNIEnv *env, jclass cls, jint display) {
     pthread_mutex_unlock(&x.lock);
     LOGI("%s", msg);
     return (*env)->NewStringUTF(env, msg);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ro_cobrabm_fexdroid_XInput_connected(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    pthread_mutex_lock(&x.lock);
+    jboolean ready = x.fd >= 0;
+    pthread_mutex_unlock(&x.lock);
+    return ready;
 }
 
 JNIEXPORT void JNICALL
