@@ -28,13 +28,23 @@ class InputSurfaceView(context: Context, private val xWidth: Int, private val xH
         private val attached = ArrayList<InputSurfaceView>() // Main thread only.
         /** A menu, the log or a dialog of the app is over the picture: the mouse is theirs. */
         @Volatile var overlayOpen = false
+            set(value) {
+                if (value && !field) current?.cancelInput()
+                field = value
+            }
     }
 
     /** eventTime of the last mouse event handled here. */
     @Volatile var lastMouseEventTime = 0L; private set
 
     override fun onAttachedToWindow() { super.onAttachedToWindow(); attached += this; current = this }
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        if (!hasWindowFocus) cancelInput()
+        super.onWindowFocusChanged(hasWindowFocus)
+    }
+
     override fun onDetachedFromWindow() {
+        cancelInput()
         // Two views can exist for a moment, see GameSession.attachSurface.
         attached -= this
         if (current === this) current = attached.lastOrNull()
@@ -42,6 +52,37 @@ class InputSurfaceView(context: Context, private val xWidth: Int, private val xH
     }
 
     var inputEnabled = false
+        set(value) {
+            if (field && !value) cancelInput()
+            field = value
+        }
+
+    private val acceptingInput get() = inputEnabled && !overlayOpen
+    private val heldKeys = HashSet<Int>()
+    private val relative = RelativeMotion { dx, dy -> XInput.moveBy(dx, dy) }
+
+    /** Android can route the corresponding UP to another window or to the menu. */
+    private fun cancelInput() {
+        fingers.clear()
+        endTouch(click = false)
+        releaseMouse()
+        for (kc in heldKeys) XInput.key(kc, false)
+        heldKeys.clear()
+        ctrlDown = false
+        altDown = false
+    }
+
+    private fun releaseMouse() {
+        relative.reset()
+        keyButtonState = 0
+        syncButtons(0)
+    }
+
+    override fun onPointerCaptureChange(hasCapture: Boolean) {
+        if (!hasCapture) releaseMouse()
+        super.onPointerCaptureChange(hasCapture)
+    }
+
     private enum class Touch { NONE, PENDING, SCROLL, DRAG, CAMERA, SECOND }
     private var touch = Touch.NONE
     private var lastX = 0f
@@ -95,14 +136,15 @@ class InputSurfaceView(context: Context, private val xWidth: Int, private val xH
 
     /** A mouse event; [located]: its coordinates are this view's. */
     fun mouseEvent(e: MotionEvent, located: Boolean = true): Boolean {
-        if (!inputEnabled) return false
+        if (!acceptingInput) return false
         lastMouseEventTime = e.eventTime
         if (located && e.actionMasked != MotionEvent.ACTION_SCROLL) { val (x, y) = toX(e.x, e.y); XInput.moveTo(x, y) }
         when (e.actionMasked) {
             // DOWN and MOVE belong to a press: a source that does not say which button means the first.
             MotionEvent.ACTION_DOWN -> syncButtons(if (e.buttonState != 0) e.buttonState else MotionEvent.BUTTON_PRIMARY)
             MotionEvent.ACTION_MOVE -> if (e.buttonState != 0) syncButtons(e.buttonState)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> syncButtons(0)
+            MotionEvent.ACTION_UP -> syncButtons(0)
+            MotionEvent.ACTION_CANCEL -> releaseMouse()
             MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE ->
                 syncButtons(e.buttonState)
             MotionEvent.ACTION_SCROLL -> scroll(e)
@@ -117,7 +159,7 @@ class InputSurfaceView(context: Context, private val xWidth: Int, private val xH
      * only repeats that button.
      */
     fun mouseBackKey(down: Boolean): Boolean {
-        if (!inputEnabled) return false
+        if (!acceptingInput) return false
         if (lastButtonState and MotionEvent.BUTTON_BACK != 0 && keyButtonState == 0) return true
         keyButtonState = if (down) MotionEvent.BUTTON_SECONDARY else 0
         syncButtons(lastButtonState)
@@ -173,7 +215,7 @@ class InputSurfaceView(context: Context, private val xWidth: Int, private val xH
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (!inputEnabled) return false
+        if (!acceptingInput) return false
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)) return mouseEvent(e)
         requestFocus()
         when (e.actionMasked) {
@@ -226,25 +268,27 @@ class InputSurfaceView(context: Context, private val xWidth: Int, private val xH
     }
 
     override fun onGenericMotionEvent(e: MotionEvent): Boolean {
-        if (!inputEnabled || !e.isFromSource(InputDevice.SOURCE_MOUSE)) return super.onGenericMotionEvent(e)
+        if (!acceptingInput || !e.isFromSource(InputDevice.SOURCE_MOUSE)) return super.onGenericMotionEvent(e)
         return mouseEvent(e)
     }
 
     /** Relative motion while the pointer is captured (games that warp/lock the cursor). */
     override fun onCapturedPointerEvent(e: MotionEvent): Boolean {
+        if (!acceptingInput) return false
         when (e.actionMasked) {
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
-                for (i in 0 until e.historySize) XInput.moveBy(e.getHistoricalX(i).toInt(), e.getHistoricalY(i).toInt())
-                XInput.moveBy(e.x.toInt(), e.y.toInt())
+                for (i in 0 until e.historySize) relative.move(e.getHistoricalX(i), e.getHistoricalY(i))
+                relative.move(e.x, e.y)
             }
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> syncButtons(e.buttonState)
+            MotionEvent.ACTION_CANCEL -> releaseMouse()
             MotionEvent.ACTION_SCROLL -> scroll(e)
         }
         return true
     }
 
     private fun key(e: KeyEvent, down: Boolean): Boolean {
-        if (!inputEnabled) return false
+        if (!acceptingInput) return false
         if (e.keyCode == KeyEvent.KEYCODE_BACK && e.scanCode == 0) return false  // system back gesture
         when (e.keyCode) {
             KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> ctrlDown = down
@@ -252,7 +296,8 @@ class InputSurfaceView(context: Context, private val xWidth: Int, private val xH
         }
         if (down && ctrlDown && altDown && hasPointerCapture()) releasePointerCapture()
         val kc = XInput.xKeycode(e)
-        if (kc < 0) return false
+        if (kc !in 8..255) return false
+        if (down) heldKeys.add(kc) else heldKeys.remove(kc)
         XInput.key(kc, down)
         return true
     }
