@@ -68,9 +68,45 @@ static uint32_t be32(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
+// Both display protocols send one packet with at most one descriptor. Even a
+// truncated packet can install descriptors, so collect them before validation.
+static int receive_packet(int sock, void *data, size_t size, int timeout_ms, int *out) {
+    struct pollfd p = { sock, POLLIN, 0 };
+    int ready = poll(&p, 1, timeout_ms);
+    if (ready < 0) return -1;
+    if (!ready) { errno = ETIMEDOUT; return -1; }
+
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control;
+    struct iovec io = { data, size };
+    struct msghdr msg = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = control.bytes,
+                          .msg_controllen = sizeof control.bytes };
+    ssize_t n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    if (n < 0) return -1;
+    bool invalid = n != (ssize_t)size || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
+    int fd = -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+        for (size_t i = 0; CMSG_LEN(i + sizeof(int)) <= c->cmsg_len; i += sizeof(int)) {
+            int received;
+            memcpy(&received, CMSG_DATA(c) + i, sizeof received);
+            if (fd < 0) fd = received;
+            else { close(received); invalid = true; }
+        }
+    }
+    if (invalid) {
+        if (fd >= 0) close(fd);
+        errno = EPROTO;
+        return -1;
+    }
+    *out = fd;
+    return 0;
+}
+
 // ATTACH request; returns the memfd (and the segment size) or -1.
 static int fxshm_attach(const char *sock_path, int shmid, int *sock_out, size_t *size_out) {
-    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    // Surface recreation can run on the UI thread. Bound the wait for fxshmd
+    // even when its accept queue is full or the daemon stops responding.
+    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (s < 0) return -1;
     struct sockaddr_un sa = { .sun_family = AF_UNIX };
     if (strlen(sock_path) >= sizeof sa.sun_path) { close(s); errno = ENAMETOOLONG; return -1; }
@@ -82,15 +118,19 @@ static int fxshm_attach(const char *sock_path, int shmid, int *sock_out, size_t 
     if (send(s, &req, sizeof req, MSG_NOSIGNAL) != (ssize_t)sizeof req) { close(s); return -1; }
 
     struct fxshm_resp resp;
-    char cbuf[CMSG_SPACE(sizeof(int))];
-    struct iovec iov = { &resp, sizeof resp };
-    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof cbuf };
-    ssize_t n = recvmsg(s, &msg, MSG_CMSG_CLOEXEC);
-    if (n != (ssize_t)sizeof resp) { close(s); errno = EPROTO; return -1; }
-    if (resp.result < 0) { close(s); errno = resp.err; return -1; }
-    int fd = -1;
-    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) memcpy(&fd, CMSG_DATA(c), sizeof fd);
+    int fd;
+    if (receive_packet(s, &resp, sizeof resp, 500, &fd) != 0) {
+        int error = errno;
+        close(s);
+        errno = error;
+        return -1;
+    }
+    if (resp.result < 0) {
+        if (fd >= 0) close(fd);
+        close(s);
+        errno = resp.err;
+        return -1;
+    }
     if (fd < 0) { close(s); errno = EPROTO; return -1; }
     *sock_out = s;
     *size_out = resp.seg.segsz;
@@ -113,14 +153,11 @@ static void direct_accept(void) {
     int c = accept4(g.listen, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (c < 0) return;
     struct fxpresent_hello hello = {0};
-    char cbuf[CMSG_SPACE(sizeof(int))];
-    struct iovec iov = { &hello, sizeof hello };
-    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof cbuf };
-    struct pollfd p = { c, POLLIN, 0 };
-    int fd = -1;
-    if (poll(&p, 1, 200) == 1 && recvmsg(c, &msg, MSG_CMSG_CLOEXEC) == (ssize_t)sizeof hello)
-        for (struct cmsghdr *m = CMSG_FIRSTHDR(&msg); m; m = CMSG_NXTHDR(&msg, m))
-            if (m->cmsg_level == SOL_SOCKET && m->cmsg_type == SCM_RIGHTS) memcpy(&fd, CMSG_DATA(m), sizeof fd);
+    int fd;
+    if (receive_packet(c, &hello, sizeof hello, 200, &fd) != 0) {
+        close(c);
+        return;
+    }
     const uint64_t need = (uint64_t)hello.first_frame + (uint64_t)hello.frame_size * hello.slots;
     struct stat st;
     if (fd < 0 || hello.magic != FXPRESENT_MAGIC || hello.version != FXPRESENT_VERSION || hello.slots != FXPRESENT_SLOTS ||
@@ -370,6 +407,12 @@ Java_ro_cobrabm_fexdroid_DisplayBridge_start(JNIEnv *env, jclass cls, jobject su
     }
     snprintf(msg, sizeof msg, "bridge running: segment %zu bytes", size);
     return (*env)->NewStringUTF(env, msg);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ro_cobrabm_fexdroid_DisplayBridge_running(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return atomic_load(&g.running);
 }
 
 JNIEXPORT void JNICALL

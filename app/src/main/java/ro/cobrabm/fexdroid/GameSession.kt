@@ -418,11 +418,23 @@ object GameSession {
     }
 
     /** Starts copying X frames to the surface once both exist. */
-    private fun attachBridge(): Unit = synchronized(this) {
+    private fun attachBridge(retry: Boolean = true): Unit = synchronized(this) {
         val xs = session ?: return
         val s = surface ?: return
         if (bridgeOn || xs.shmid < 0) return
         append(DisplayBridge.start(s, xs.fxshmSocket, xs.shmid, AppSettings.fps, xs.presentSocket))
-        bridgeOn = true
+        bridgeOn = DisplayBridge.running()
+        if (!bridgeOn && retry) {
+            // A busy fxshmd can miss the attach deadline. Retry once off the UI
+            // thread, only if the original session still owns this surface.
+            val gen = generation
+            thread(name = "display-retry", isDaemon = true) {
+                Thread.sleep(250)
+                synchronized(this) {
+                    if (generation == gen && session === xs && surface === s && s.isValid)
+                        attachBridge(retry = false)
+                }
+            }
+        }
     }
 }
